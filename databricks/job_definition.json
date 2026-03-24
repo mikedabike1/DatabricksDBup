@@ -1,0 +1,50 @@
+{
+  "name": "databricks-dbup-runner",
+  "description": "DatabricksDBup – runs pending schema migrations in version order and records each result in the Delta journal table.",
+  "max_concurrent_runs": 1,
+  "timeout_seconds": 1800,
+  "job_clusters": [
+    {
+      "job_cluster_key": "dbup_cluster",
+      "new_cluster": {
+        "spark_version": "${CLUSTER_SPARK_VERSION}",
+        "node_type_id": "${CLUSTER_NODE_TYPE_ID}",
+        "num_workers": 1,
+        "spark_conf": {
+          "spark.databricks.delta.preview.enabled": "true",
+          "spark.sql.adaptive.enabled": "true"
+        },
+        "spark_env_vars": {
+          "PYSPARK_PYTHON": "/databricks/python3/bin/python3"
+        },
+        "enable_elastic_disk": true,
+        "runtime_engine": "STANDARD"
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "task_key": "run_migrations",
+      "description": "Execute pending SQL migrations and update the journal table",
+      "job_cluster_key": "dbup_cluster",
+      "spark_python_task": {
+        "python_file": "${DBFS_RUNNER_PATH}/dbup_runner.py",
+        "parameters": [
+          "--migration-path", "${DBFS_MIGRATION_PATH}/",
+          "--catalog",        "${JOURNAL_CATALOG}",
+          "--schema",         "${JOURNAL_SCHEMA}"
+        ]
+      },
+      "timeout_seconds": 1800,
+      "max_retries": 0
+    }
+  ],
+  "tags": {
+    "managed-by": "gitlab-ci",
+    "project":    "databricks-dbup"
+  },
+  "email_notifications": {
+    "on_failure": [],
+    "no_alert_for_skipped_runs": true
+  }
+}
