@@ -1,0 +1,126 @@
+# =============================================================================
+# DatabricksDBup – GitLab CI Pipeline
+# =============================================================================
+#
+# Pipeline stages
+# ---------------
+# 1. validate   – check migration file naming convention (fast, no Databricks calls)
+# 2. upload     – push SQL scripts + runner to DBFS
+# 3. deploy     – create/update the Databricks Lakeflow Job definition
+# 4. migrate    – trigger the job and wait for it to finish
+#
+# Required CI/CD variables (Settings → CI/CD → Variables)
+# --------------------------------------------------------
+# DATABRICKS_HOST    – e.g. https://adb-<id>.azuredatabricks.net  (not masked)
+# DATABRICKS_TOKEN   – personal access token                       (masked + protected)
+#
+# Optional CI/CD variables (override defaults here)
+# --------------------------------------------------
+# DBUP_JOB_NAME         (default: databricks-dbup-runner)
+# DBFS_MIGRATION_PATH   (default: dbfs:/dbup/migrations)
+# DBFS_RUNNER_PATH      (default: dbfs:/dbup/runner)
+# JOURNAL_CATALOG       (default: empty → Hive metastore)
+# JOURNAL_SCHEMA        (default: dbup)
+# CLUSTER_SPARK_VERSION (default: 14.3.x-scala2.12)
+# CLUSTER_NODE_TYPE_ID  (default: i3.xlarge)
+# POLL_INTERVAL_SEC     (default: 30)
+# RUN_TIMEOUT_SEC       (default: 1800)
+# =============================================================================
+
+stages:
+  - validate
+  - upload
+  - deploy
+  - migrate
+
+# ---------------------------------------------------------------------------
+# Shared defaults
+# ---------------------------------------------------------------------------
+default:
+  image: python:3.11-slim
+  before_script:
+    - pip install --quiet --no-cache-dir databricks-sdk
+
+variables:
+  # Databricks connection – set these in GitLab CI/CD variables
+  DATABRICKS_HOST: ""
+  DATABRICKS_TOKEN: ""
+
+  # DatabricksDBup configuration – override as needed
+  DBUP_JOB_NAME:         "databricks-dbup-runner"
+  DBFS_MIGRATION_PATH:   "dbfs:/dbup/migrations"
+  DBFS_RUNNER_PATH:      "dbfs:/dbup/runner"
+  JOURNAL_CATALOG:       ""
+  JOURNAL_SCHEMA:        "dbup"
+  CLUSTER_SPARK_VERSION: "14.3.x-scala2.12"
+  CLUSTER_NODE_TYPE_ID:  "i3.xlarge"
+  POLL_INTERVAL_SEC:     "30"
+  RUN_TIMEOUT_SEC:       "1800"
+
+# ---------------------------------------------------------------------------
+# Stage 1 – validate
+# Checks migration naming convention; no Databricks credentials required.
+# Runs on every push (including MRs) so developers get fast feedback.
+# ---------------------------------------------------------------------------
+validate-migrations:
+  stage: validate
+  before_script: []          # no SDK needed here
+  image: python:3.11-slim
+  script:
+    - python scripts/validate_migrations.py migrations/
+  rules:
+    # Always run on every pipeline
+    - when: always
+
+# ---------------------------------------------------------------------------
+# Stage 2 – upload
+# Upload SQL scripts and the runner to DBFS.
+# Only runs on protected branches (main/master) to avoid polluting shared DBFS.
+# ---------------------------------------------------------------------------
+upload-scripts:
+  stage: upload
+  script:
+    - python scripts/upload_scripts.py
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "web"       # allow manual web triggers
+  environment:
+    name: databricks/$CI_COMMIT_BRANCH
+
+# ---------------------------------------------------------------------------
+# Stage 3 – deploy
+# Create or update the Databricks Lakeflow Job definition.
+# Outputs job.env (contains DBUP_JOB_ID) as a dotenv artifact for stage 4.
+# ---------------------------------------------------------------------------
+deploy-job:
+  stage: deploy
+  script:
+    - python databricks/deploy_job.py
+  artifacts:
+    reports:
+      dotenv: job.env      # makes DBUP_JOB_ID available to downstream jobs
+    expire_in: 1 hour
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "web"
+  needs:
+    - upload-scripts
+
+# ---------------------------------------------------------------------------
+# Stage 4 – migrate
+# Trigger the Lakeflow Job and stream status until it reaches a terminal state.
+# The exit code of run_and_wait.py controls the CI job result.
+# ---------------------------------------------------------------------------
+run-migrations:
+  stage: migrate
+  script:
+    - python scripts/run_and_wait.py
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "web"
+  needs:
+    - job: deploy-job
+      artifacts: true       # inherit DBUP_JOB_ID from job.env
+  environment:
+    name: databricks/$CI_COMMIT_BRANCH
+  timeout: 35 minutes       # slightly longer than RUN_TIMEOUT_SEC (30 min)
